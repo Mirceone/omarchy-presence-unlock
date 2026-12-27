@@ -96,7 +96,19 @@ discovery, and when a scan restart is due.
 
 The scanner was also run against a simulated BlueZ on a private bus that reports
 each device once per scan. The restart method follows from the source of BlueZ
-5.66, 5.87 and 5.88 and **has not yet been tested on hardware**.
+5.66, 5.87 and 5.88.
+
+Hardware testing of the current scanner, with an Apple Watch on one x86_64 PC
+running Omarchy 4.6.3:
+
+- The unlocked Watch authorized an unlock on the first attempt, 4 out of 4 times.
+- With the Watch locked, all 11 attempts were refused. Unlocking the Watch
+  restored authorization.
+- Over six minutes awake, the longest gap between reports was 1.6 seconds, with
+  0 to 3 scan restarts per 30 seconds.
+- After a 10-second suspend, the scanner recovered by itself. The first two
+  attempts were refused and the third, 9 seconds after waking, succeeded.
+- Omarchy's Bluetooth panel worked normally and still found other devices.
 
 Hardware testing reported by the contributor, for the first version of this
 scanner, which stopped and started discovery once per second:
@@ -120,8 +132,9 @@ No IRKs, Bluetooth identifiers, or raw captures accompany this report.
 
 ## Remaining limitations
 
-Sleep/wake reliability and reboot behavior have not been verified. The clock
-and fail-closed transport handling are not substitutes for those hardware tests.
+Only one short suspend has been tested. Longer sleep and reboot behavior have not
+been verified. The clock and fail-closed transport handling are not substitutes
+for those hardware tests.
 
 While another client scans, the scanner cannot always restart the scan, so a
 controller that filters duplicates may deliver too few reports to authorize.
