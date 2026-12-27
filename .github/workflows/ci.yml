@@ -109,3 +109,16 @@ jobs:
           grep --fixed-strings 'pkgname = omarchy-presence-unlock' .SRCINFO
           grep --fixed-strings 'depends = bluez' .SRCINFO
           grep --fixed-strings 'depends = pam' .SRCINFO
+
+      # A version that is being prepared has no tag, and so no archive, yet.
+      - name: Verify the source checksum of a released version
+        shell: bash
+        run: |
+          source ./PKGBUILD
+          cd "$RUNNER_TEMP"
+          tag=$(git ls-remote --tags "$url" "refs/tags/v$pkgver")
+          if [[ -z $tag ]]; then
+            echo "v$pkgver is not tagged yet; nothing to verify"
+            exit 0
+          fi
+          curl -fsSL --retry 3 "${source[0]#*::}" | sha256sum | grep --fixed-strings "${sha256sums[0]}"

@@ -138,7 +138,12 @@ enum Commands {
     /// plugin, the Alt binding, the Omarchy menu entry, and the presence
     /// service. Unprivileged, and safe to rerun after an Omarchy or package
     /// update.
-    Setup,
+    Setup {
+        /// Do nothing unless the lock was built from an older Omarchy or an
+        /// older version of this package. Used by the Omarchy update hook.
+        #[arg(long)]
+        if_outdated: bool,
+    },
     /// Uninstall the application: restore Omarchy's built-in lock, remove this
     /// user's integration, then remove the system-wide package through sudo.
     /// Enrolled devices are preserved unless --forget-devices is given.
@@ -361,7 +366,8 @@ fn main() {
         Some(Commands::MgmtMonitor { adapter_index }) => enrollment::run_mgmt_helper(adapter_index),
         Some(Commands::Doctor) => doctor::doctor(),
         Some(Commands::Status) => status(),
-        Some(Commands::Setup) => setup::apply(),
+        Some(Commands::Setup { if_outdated: false }) => setup::apply(),
+        Some(Commands::Setup { if_outdated: true }) => setup::refresh(),
         Some(Commands::Uninstall { forget_devices }) => uninstall(forget_devices),
         Some(Commands::Init) => wizard::run(),
     };

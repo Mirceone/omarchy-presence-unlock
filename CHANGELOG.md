@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- The presence lock is a copy of Omarchy's lock screen, and it now stays up to
+  date. `omarchy update` regenerates it when Omarchy's lock changes, and `doctor`
+  reports an outdated one. Until now it kept the version from the day you ran
+  setup, without later Omarchy fixes.
+- `PKGBUILD` has the right source checksum, so it builds again.
+
+### Changed
+
+- When Presence Unlock refuses, the lock screen says why: your device is locked,
+  has not been found yet, or the presence service is not running.
+
+### Upgrading
+
+After installing the package, run `omarchy-presence-unlock setup` once inside
+your Omarchy session. This also adds the hook that keeps the lock up to date.
+
 ## v0.2.1
 
 Apple Watch unlocking is more reliable, and an ARM64 package is available.

@@ -3,10 +3,13 @@ use nix::{
     unistd::Uid,
 };
 use omarchy_presence_unlock_protocol::{paths, wire};
-use pam::{PamHandle, PamItemType, PamModule, PamReturnCode, export_pam_module, get_item};
+use pam::{
+    PamHandle, PamItemType, PamMessage, PamMessageStyle, PamModule, PamReturnCode,
+    export_pam_module, get_item,
+};
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::{
-    ffi::{CStr, c_uint},
+    ffi::{CStr, CString, c_int, c_uint},
     fs::File,
     io::{ErrorKind, Read, Write},
     os::{
@@ -53,16 +56,68 @@ fn authenticate(handle: &PamHandle, _args: &[&CStr]) -> PamReturnCode {
         return PamReturnCode::Service_Err;
     }
 
-    let path = paths::socket_path(uid);
-    let Ok(metadata) = std::fs::metadata(&path) else {
-        return PamReturnCode::Authinfo_Unavail;
-    };
-    if !socket_metadata_is_safe(&metadata, uid) {
-        return PamReturnCode::Authinfo_Unavail;
+    let reply = ask(&paths::socket_path(uid), uid);
+    if let Some(reason) = refusal(reply) {
+        explain(handle, reason);
     }
-    match exchange(&path) {
-        Some(reply) => reply_result(reply),
-        None => PamReturnCode::Authinfo_Unavail,
+    reply.map_or(PamReturnCode::Authinfo_Unavail, reply_result)
+}
+
+fn ask(path: &Path, uid: u32) -> Option<Reply> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !socket_metadata_is_safe(&metadata, uid) {
+        return None;
+    }
+    exchange(path)
+}
+
+/// What to tell the lock screen, or nothing when there is nothing to add.
+fn refusal(reply: Option<Reply>) -> Option<&'static str> {
+    match reply {
+        None => Some(wire::REFUSAL_UNAVAILABLE),
+        Some(Reply::Deny(reason)) => reason,
+        Some(Reply::Allow) => None,
+    }
+}
+
+/// Sends the reason to the application as an informational PAM message.
+///
+/// Advisory only: the result is already decided, so an application without a
+/// conversation, or one that rejects the message, changes nothing.
+#[allow(unsafe_code, clippy::trivially_copy_pass_by_ref)]
+fn explain(handle: &PamHandle, reason: &str) {
+    let Ok(text) = CString::new(format!("{}{reason}", wire::REFUSAL_PREFIX)) else {
+        return;
+    };
+    let Ok(item) = get_item(handle, PamItemType::Conv) else {
+        return;
+    };
+    // SAFETY: Linux-PAM stores PAM_CONV as a `struct pam_conv` that stays valid
+    // for the transaction, which outlives this synchronous call.
+    let conversation = unsafe { &*std::ptr::from_ref(item).cast::<pam::ffi::pam_conv>() };
+    let Some(converse) = conversation.conv else {
+        return;
+    };
+    let message = PamMessage {
+        msg_style: PamMessageStyle::Text_Info as c_int,
+        msg: text.as_ptr(),
+    };
+    let mut messages = std::ptr::from_ref(&message);
+    let mut responses = std::ptr::null_mut();
+    // SAFETY: one message is passed with a count of one, and it and its text
+    // outlive the call. The application allocates the responses with malloc and
+    // hands them over, so both the text and the array are freed here.
+    unsafe {
+        let result = converse(
+            1,
+            &raw mut messages,
+            &raw mut responses,
+            conversation.appdata_ptr,
+        );
+        if result == PamReturnCode::Success as c_int && !responses.is_null() {
+            nix::libc::free((*responses).resp.cast());
+            nix::libc::free(responses.cast());
+        }
     }
 }
 
@@ -223,7 +278,8 @@ fn millis_until(deadline: Instant) -> Option<PollTimeout> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Reply {
     Allow,
-    Deny,
+    /// Refused, with the reason when it is one the lock screen can explain.
+    Deny(Option<&'static str>),
 }
 
 fn parse_reply(reply: &[u8]) -> Option<Reply> {
@@ -231,13 +287,19 @@ fn parse_reply(reply: &[u8]) -> Option<Reply> {
         return Some(Reply::Allow);
     }
     let reason = reply.strip_prefix(b"DENY ")?.strip_suffix(b"\n")?;
-    (!reason.is_empty() && reason.iter().all(u8::is_ascii_graphic)).then_some(Reply::Deny)
+    (!reason.is_empty() && reason.iter().all(u8::is_ascii_graphic)).then(|| {
+        Reply::Deny(
+            wire::POLICY_DENIALS
+                .into_iter()
+                .find(|known| known.as_bytes() == reason),
+        )
+    })
 }
 
 fn reply_result(reply: Reply) -> PamReturnCode {
     match reply {
         Reply::Allow => PamReturnCode::Success,
-        Reply::Deny => PamReturnCode::Auth_Err,
+        Reply::Deny(_) => PamReturnCode::Auth_Err,
     }
 }
 
@@ -336,6 +398,77 @@ mod tests {
     }
 
     #[test]
+    fn only_a_refusal_is_explained_and_only_with_a_known_reason() {
+        assert_eq!(refusal(None), Some(wire::REFUSAL_UNAVAILABLE));
+        assert_eq!(refusal(Some(Reply::Allow)), None);
+        for reason in wire::POLICY_DENIALS {
+            let reply = parse_reply(wire::deny(reason).as_bytes());
+            assert_eq!(refusal(reply), Some(reason));
+        }
+        // A reason from a newer daemon still denies, without an explanation.
+        let unknown = parse_reply(b"DENY something-new\n");
+        assert_eq!(unknown, Some(Reply::Deny(None)));
+        assert_eq!(refusal(unknown), None);
+    }
+
+    /// The reason crosses a real Linux-PAM handle, and an application that
+    /// rejects it or offers no conversation is not an error.
+    #[test]
+    #[allow(unsafe_code)]
+    fn the_reason_reaches_the_application_through_pam() {
+        use std::ffi::{c_char, c_void};
+
+        /// Records the message in the `Vec` behind `data`, then fails if asked.
+        unsafe extern "C" fn record(
+            count: c_int,
+            messages: *mut *const PamMessage,
+            responses: *mut *mut pam::PamResponse,
+            data: *mut c_void,
+        ) -> c_int {
+            assert_eq!(count, 1);
+            // SAFETY: `explain` passes one valid message, and `data` is the
+            // test's `Vec`.
+            unsafe {
+                let message = &**messages;
+                assert_eq!(message.msg_style, PamMessageStyle::Text_Info as c_int);
+                let text = CStr::from_ptr(message.msg.cast::<c_char>());
+                let seen = &mut *data.cast::<Vec<String>>();
+                seen.push(text.to_str().unwrap().to_string());
+                if seen.len() > 1 {
+                    return PamReturnCode::Conv_Err as c_int;
+                }
+                *responses = nix::libc::calloc(1, size_of::<pam::PamResponse>()).cast();
+            }
+            PamReturnCode::Success as c_int
+        }
+
+        let mut seen = Vec::<String>::new();
+        let conversation = pam::ffi::pam_conv {
+            conv: Some(record),
+            appdata_ptr: std::ptr::from_mut(&mut seen).cast(),
+        };
+        let handle = pam::start("presence-unit-test", Some("root"), &conversation).unwrap();
+        explain(handle, wire::DENY_DEVICE_LOCKED);
+        explain(handle, wire::REFUSAL_UNAVAILABLE);
+        pam::end(handle, PamReturnCode::Auth_Err);
+        assert_eq!(
+            seen,
+            [
+                "presence-unlock:device-locked",
+                "presence-unlock:unavailable"
+            ]
+        );
+
+        let silent = pam::ffi::pam_conv {
+            conv: None,
+            appdata_ptr: std::ptr::null_mut(),
+        };
+        let handle = pam::start("presence-unit-test", Some("root"), &silent).unwrap();
+        explain(handle, wire::DENY_STALE);
+        pam::end(handle, PamReturnCode::Auth_Err);
+    }
+
+    #[test]
     fn unterminated_and_slow_replies_fail_closed_within_one_deadline() {
         for response in [b"TOO-LONG\n".as_slice(), b"ALLOW".as_slice()] {
             let (path, server) = test_server(move |mut stream| {
@@ -378,7 +511,10 @@ mod tests {
     fn maps_complete_allow_and_deny_replies() {
         for (response, expected) in [
             (wire::RESP_ALLOW.as_bytes(), Reply::Allow),
-            (b"DENY stale\n".as_slice(), Reply::Deny),
+            (
+                b"DENY stale\n".as_slice(),
+                Reply::Deny(Some(wire::DENY_STALE)),
+            ),
         ] {
             let (path, server) = test_server(move |mut stream| {
                 let mut request = [0; wire::REQ_CHECK.len()];

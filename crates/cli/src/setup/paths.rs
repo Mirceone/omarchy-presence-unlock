@@ -32,6 +32,11 @@ pub(super) fn menu_extensions_path() -> Result<PathBuf, String> {
     Ok(home_dir()?.join(".config/omarchy/extensions/omarchy-menu.jsonc"))
 }
 
+/// Omarchy runs every file in this directory after `omarchy update`.
+pub(super) fn update_hook_path() -> Result<PathBuf, String> {
+    Ok(home_dir()?.join(".config/omarchy/hooks/post-update.d/omarchy-presence-unlock"))
+}
+
 pub(super) fn state_dir() -> Result<PathBuf, String> {
     let base = match env::var_os("XDG_STATE_HOME") {
         Some(path) => PathBuf::from(path),

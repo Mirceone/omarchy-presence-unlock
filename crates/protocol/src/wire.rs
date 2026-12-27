@@ -32,6 +32,21 @@ pub const DENY_DEVICE_LOCKED: &str = "device-locked";
 /// Some devices qualify, but fewer than the configured multi-device rule requires.
 pub const DENY_MULTI_DEVICE_AUTH: &str = "multi-device-auth";
 
+/// Every reason the daemon's policy gives for refusing an unlock.
+pub const POLICY_DENIALS: [&str; 5] = [
+    DENY_NO_DEVICE,
+    DENY_STALE,
+    DENY_INSUFFICIENT_SAMPLES,
+    DENY_DEVICE_LOCKED,
+    DENY_MULTI_DEVICE_AUTH,
+];
+
+/// Starts the PAM message that tells the lock screen why it was refused. It is
+/// followed by one of [`POLICY_DENIALS`] or [`REFUSAL_UNAVAILABLE`].
+pub const REFUSAL_PREFIX: &str = "presence-unlock:";
+/// The daemon could not be asked.
+pub const REFUSAL_UNAVAILABLE: &str = "unavailable";
+
 /// One `STATUS` row: `DEVICE <id> <profile> <ALLOW|DENY reason> rssi=<dbm|->`.
 #[must_use]
 pub fn device_status(id: &str, profile: &str, decision: &str, rssi: Option<i16>) -> String {

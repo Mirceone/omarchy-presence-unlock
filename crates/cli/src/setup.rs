@@ -5,10 +5,12 @@
 //! for why a clone, and for the anchors that generate it.
 //!
 //! Each piece owns one surface: [`lock`] the plugin, [`binding`] the Hyprland
-//! gesture, [`menu`] the Omarchy menu row, [`service`] the daemon's units and
-//! the PAM policy they answer for, and [`paths`] the locations they share.
+//! gesture, [`menu`] the Omarchy menu row, [`hook`] the refresh after an Omarchy
+//! update, [`service`] the daemon's units and the PAM policy they answer for,
+//! and [`paths`] the locations they share.
 
 pub(crate) mod binding;
+mod hook;
 pub(crate) mod lock;
 mod menu;
 mod paths;
@@ -25,6 +27,37 @@ fn run(command: &mut Command) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!("command exited with {status}"))
+    }
+}
+
+/// Regenerates the presence lock if Omarchy or this package changed what it is
+/// built from, and does nothing otherwise.
+///
+/// Run by the post-update hook. It leaves a locked session alone: Omarchy
+/// refuses to restart the shell then, and replacing the files of the lock that
+/// is guarding the session gains nothing until it can.
+///
+/// # Errors
+///
+/// Returns an error when the lock is outdated and could not be replaced.
+pub fn refresh() -> Result<(), String> {
+    if !lock::is_installed()? || lock::freshness()? == lock::Freshness::Current {
+        return Ok(());
+    }
+    if lock::session_is_locked() {
+        return Err(
+            "the presence lock is outdated, but the screen is locked; unlock it and run `omarchy-presence-unlock setup`"
+                .into(),
+        );
+    }
+    println!("Updating the presence lock to match this Omarchy release.");
+    apply()?;
+    match lock::freshness()? {
+        lock::Freshness::Current => Ok(()),
+        lock::Freshness::Outdated => Err(
+            "the presence lock was updated, but the shell still runs the old one; rerun `omarchy-presence-unlock setup`"
+                .into(),
+        ),
     }
 }
 
@@ -54,6 +87,7 @@ pub fn apply() -> Result<(), String> {
     lock::install(&plugin_id, &clone)?;
     let integrated = binding::install()
         .and_then(|()| menu::install())
+        .and_then(|()| hook::install())
         .and_then(|()| binding::reload_hyprland(&baseline));
     if let Err(error) = integrated {
         if !first_install {
@@ -62,6 +96,7 @@ pub fn apply() -> Result<(), String> {
         let undone = lock::remove()
             .and_then(|()| binding::remove())
             .and_then(|()| menu::remove())
+            .and_then(|()| hook::remove())
             .and_then(|()| binding::reload_hyprland(&baseline));
         return Err(match undone {
             Ok(()) => format!("{error}\nSetup was undone; the stock lock is active."),
