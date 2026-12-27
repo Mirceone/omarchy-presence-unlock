@@ -25,7 +25,7 @@ pub enum Verdict {
     Undecided,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Identity {
     /// The device rotates Resolvable Private Addresses derived from this IRK.
     pub irk: Option<IrkMatcher>,
@@ -135,6 +135,37 @@ impl Identity {
             return false;
         }
         true
+    }
+}
+
+/// Every enrolled identity, detached from the fleet's evidence.
+///
+/// Lets the transport discard strangers as signals arrive, without taking the
+/// lock that guards presence decisions.
+#[derive(Debug, Clone)]
+pub struct Identities(Vec<Identity>);
+
+impl Identities {
+    /// True when some device might be behind `address`.
+    #[must_use]
+    pub fn is_interested(&self, address: &Address) -> bool {
+        self.0
+            .iter()
+            .any(|identity| identity.verdict(address) != Verdict::Reject)
+    }
+
+    /// True when some device fully matches, payload criteria included.
+    #[must_use]
+    pub fn matches(&self, advertisement: &Advertisement<'_>) -> bool {
+        self.0
+            .iter()
+            .any(|identity| identity.matches(advertisement))
+    }
+}
+
+impl FromIterator<Identity> for Identities {
+    fn from_iter<I: IntoIterator<Item = Identity>>(identities: I) -> Self {
+        Self(identities.into_iter().collect())
     }
 }
 

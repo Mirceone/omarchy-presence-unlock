@@ -66,6 +66,7 @@ pub fn parse_bluez_info_irk(info: &str) -> Result<[u8; 16], BluezIrkError> {
 
 /// Matches Resolvable Private Addresses against a fixed IRK.
 /// Holds the expanded AES-128 key schedule so hot-path matching does no key setup.
+#[derive(Clone)]
 pub struct IrkMatcher {
     cipher: Aes128,
 }
