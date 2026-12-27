@@ -43,10 +43,13 @@ Use **Setup › Security › Presence Unlock** to enroll and manage devices.
 
 ## After an Omarchy update
 
-Nothing is required. Presence Unlock continues to use your existing setup.
+Nothing is required. The presence lock is a copy of Omarchy's lock screen, and
+setup installs a hook that regenerates it when `omarchy update` changes the
+original. This restarts the Omarchy shell, and only happens when needed.
 
-Rerun `omarchy-presence-unlock setup` only when you want it to adopt changes
-from a newer Omarchy lock screen. It is safe to do so at any time.
+If the lock could not be updated, you get a notification and
+`omarchy-presence-unlock doctor` explains why. The existing lock keeps working.
+After updating without `omarchy update`, run `omarchy-presence-unlock setup`.
 
 ## Removing
 

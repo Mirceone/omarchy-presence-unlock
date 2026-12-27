@@ -93,6 +93,19 @@ fn collect_integration(checks: &mut Vec<Check>) -> Result<(), String> {
         ),
     );
     pass(checks, "Alt hold/release binding".to_string());
+    if lock::freshness()? == lock::Freshness::Outdated {
+        return Err(
+            "the presence lock was built from an older Omarchy or package version and may lack lock screen fixes; run `omarchy-presence-unlock setup`"
+                .into(),
+        );
+    }
+    pass(
+        checks,
+        format!(
+            "presence lock matches this version of {}",
+            lock::STOCK_PLUGIN_ID
+        ),
+    );
     service::policy_installed()?;
     pass(
         checks,

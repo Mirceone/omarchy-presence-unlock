@@ -5,7 +5,7 @@
 //! module while the presence lock is still active would leave a broken lock
 //! integration and no installed command with which to retry cleanup.
 
-use super::{binding, lock, menu, paths, service};
+use super::{binding, hook, lock, menu, paths, service};
 use omarchy_presence_unlock_protocol::paths as protocol_paths;
 use std::process::Command;
 
@@ -67,6 +67,7 @@ pub fn uninstall(enrollment: Enrollment) -> Vec<Step> {
         lock::remove(),
     ));
     steps.push(step("Removed the Omarchy menu entry", menu::remove()));
+    steps.push(step("Removed the Omarchy update hook", hook::remove()));
     let baseline = binding::config_errors();
     steps.push(step("Removed the Alt unlock binding", binding::remove()));
     // Advisory: the block is already gone from bindings.lua, so Hyprland drops

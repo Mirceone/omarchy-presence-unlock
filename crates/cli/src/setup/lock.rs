@@ -3,9 +3,9 @@
 //! Omarchy's own answer to "I want a different lock screen" is a clone: the
 //! stock plugin copied into `~/.config/omarchy/plugins/`, enabled in place of
 //! the built-in one. That is the path taken here. The clone is generated from
-//! whatever lock the running Omarchy ships, so upstream fixes arrive with an
-//! `omarchy update` plus one `omarchy-presence-unlock setup`, and nothing this
-//! project writes ever lands in a package-owned file.
+//! whatever lock the running Omarchy ships. An `omarchy update` runs setup
+//! again through [`super::hook`] when that lock changed, so upstream fixes
+//! arrive, and nothing this project writes ever lands in a package-owned file.
 //!
 //! Every edit is anchored on an exact run of stock lines. An anchor that is
 //! missing, or present more than once, fails the whole render: an Omarchy
@@ -49,19 +49,39 @@ const SERVICE_STATE_PATCH: &str = r#"  property bool strandedLockResolved: false
 
   // omarchy-presence-unlock:presence
   //
-  // Wording for the presence hint under the password field. Edit freely: no
-  // authentication decision reads these strings.
+  // Wording for the presence hint under the password field. No authentication
+  // decision reads these strings. Setup and Omarchy updates rewrite this file.
   readonly property string presenceIdleText: "Hold Alt to unlock with your trusted device"
   readonly property string presenceHoldingText: "Keep holding Alt to confirm unlock…"
   readonly property string presenceCheckingText: "Checking presence, authenticating…"
   readonly property string presenceRetryText: "Could not confirm presence. Hold Alt to retry."
   readonly property string presenceCancelledText: "Hold Alt a little longer to unlock."
+  readonly property string presenceLockedText: "Your device is locked. Unlock it, then hold Alt again."
+  readonly property string presenceAbsentText: "Can't find your device yet. Hold Alt to retry."
+  readonly property string presenceWeakText: "Still looking for your device. Hold Alt to retry."
+  readonly property string presenceQuorumText: "More of your devices must be nearby and unlocked."
+  readonly property string presenceUnavailableText: "Presence unlock isn't running. Use your password."
   // The gesture, not Hyprland's long_press: the binding reports the press and
   // release edges and this timer decides when a hold counts as deliberate.
   readonly property int presenceHoldMs: 400
   property string presenceMessage: presenceIdleText
   property bool presenceAuthenticating: false
   property bool presenceConfigured: false
+  // Why the last attempt was refused, as the PAM module reported it. Only
+  // chooses the text shown: the PAM result alone decides whether to unlock.
+  property string presenceRefusal: ""
+
+  function presenceRefusalText() {
+    switch (presenceRefusal) {
+    case "device-locked": return presenceLockedText
+    case "no-device": return presenceAbsentText
+    case "stale":
+    case "insufficient-samples": return presenceWeakText
+    case "multi-device-auth": return presenceQuorumText
+    case "unavailable": return presenceUnavailableText
+    default: return presenceRetryText
+    }
+  }
 
   function cancelPresence() {
     presenceHoldTimer.stop()
@@ -107,6 +127,7 @@ const SERVICE_STATE_PATCH: &str = r#"  property bool strandedLockResolved: false
       }
 
       root.presenceMessage = root.presenceCheckingText
+      root.presenceRefusal = ""
       root.presenceAuthenticating = true
       if (!presencePam.start()) {
         root.presenceAuthenticating = false
@@ -120,6 +141,11 @@ const SERVICE_STATE_PATCH: &str = r#"  property bool strandedLockResolved: false
     config: "omarchy-lock-presence"
     user: root.userName
 
+    onPamMessage: {
+      var prefix = "presence-unlock:"
+      if (message.startsWith(prefix)) root.presenceRefusal = message.slice(prefix.length)
+    }
+
     onCompleted: function(result) {
       // An aborted attempt still completes. Only a result this lock is still
       // waiting for may unlock it.
@@ -127,12 +153,12 @@ const SERVICE_STATE_PATCH: &str = r#"  property bool strandedLockResolved: false
       root.presenceAuthenticating = false
       if (!root.lockRequested || !sessionLock.secure || root.authenticatingPassword) return
       if (result === PamResult.Success) root.finishUnlock()
-      else root.presenceMessage = root.presenceRetryText
+      else root.presenceMessage = root.presenceRefusalText()
     }
 
     onError: function(error) {
       root.presenceAuthenticating = false
-      if (root.lockRequested) root.presenceMessage = root.presenceRetryText
+      if (root.lockRequested) root.presenceMessage = root.presenceRefusalText()
     }
   }
 
@@ -276,7 +302,7 @@ fn apply(source: &str, anchor: &str, patch: &str, file: &str) -> Result<String, 
     match source.matches(anchor).count() {
         1 => Ok(source.replacen(anchor, patch, 1)),
         0 => Err(format!(
-            "this Omarchy release changed {file}: the presence integration cannot find\n  {}\nRun `omarchy-presence-unlock doctor` after updating this package.",
+            "this Omarchy release changed {file}: the presence integration cannot find\n  {}\nInstall a newer omarchy-presence-unlock, then run `omarchy-presence-unlock setup`.",
             anchor.trim_end()
         )),
         found => Err(format!(
@@ -492,7 +518,11 @@ fn write_clone(plugin_id: &str, clone: &Clone) -> Result<(), String> {
 ///
 /// Not a security digest: the only question is whether these bytes differ
 /// from the ones a running shell already compiled.
-fn fingerprint(clone: &Clone) -> String {
+///
+/// # Errors
+///
+/// Returns an error when a file the clone copies cannot be read.
+fn fingerprint(clone: &Clone) -> Result<String, String> {
     use std::hash::{Hash as _, Hasher as _};
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -500,7 +530,69 @@ fn fingerprint(clone: &Clone) -> String {
         name.hash(&mut hasher);
         contents.hash(&mut hasher);
     }
-    format!("{:016x}", hasher.finish())
+    // Directory order is not stable, and must not look like a change.
+    let mut copied: Vec<_> = clone.copied.iter().collect();
+    copied.sort_by(|(_, left), (_, right)| left.cmp(right));
+    for (source, name) in copied {
+        name.hash(&mut hasher);
+        fs::read(source)
+            .map_err(|error| format!("cannot read {}: {error}", source.display()))?
+            .hash(&mut hasher);
+    }
+    Ok(format!("{:016x}", hasher.finish()))
+}
+
+/// Whether the running lock is the one setup would generate now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Freshness {
+    Current,
+    /// The stock lock or this package's patches changed since setup last ran.
+    Outdated,
+}
+
+/// Compares what setup last applied with what it would apply now.
+///
+/// It compares what the clone was built from, not the installed files, so a
+/// user's edit to the wording does not count as outdated.
+///
+/// # Errors
+///
+/// Returns an error when the stock lock cannot be read, or changed in a way
+/// this package cannot patch.
+pub(crate) fn freshness() -> Result<Freshness, String> {
+    let clone = render_clone(&plugin_id()?)?;
+    Ok(compare(
+        &fingerprint(&clone)?,
+        applied_fingerprint()?.as_deref(),
+    ))
+}
+
+/// A missing record means an unknown lock is running, which is not current.
+fn compare(expected: &str, applied: Option<&str>) -> Freshness {
+    if applied == Some(expected) {
+        Freshness::Current
+    } else {
+        Freshness::Outdated
+    }
+}
+
+fn stamp_path() -> Result<PathBuf, String> {
+    Ok(paths::state_dir()?.join("lock.fingerprint"))
+}
+
+fn applied_fingerprint() -> Result<Option<String>, String> {
+    Ok(fs::read_to_string(stamp_path()?)
+        .ok()
+        .map(|recorded| recorded.trim().to_string()))
+}
+
+/// Whether the shell reports the session locked. A shell that does not answer
+/// is not guarding anything.
+pub(super) fn session_is_locked() -> bool {
+    Command::new("omarchy-shell")
+        .args(["lock", "isLocked"])
+        .output()
+        .is_ok_and(|output| output.stdout.trim_ascii() == b"true")
 }
 
 /// Restarts the Omarchy shell when the lock code changed, and only then.
@@ -512,11 +604,11 @@ fn fingerprint(clone: &Clone) -> String {
 /// avoiding when nothing changed, and silently running stale code is worse
 /// than a reload, so the applied fingerprint is recorded and compared.
 pub(super) fn reload_code(clone: &Clone) -> Result<(), String> {
-    let applied = fingerprint(clone);
-    let stamp = paths::state_dir()?.join("lock.fingerprint");
-    if fs::read_to_string(&stamp).is_ok_and(|recorded| recorded.trim() == applied) {
+    let applied = fingerprint(clone)?;
+    if compare(&applied, applied_fingerprint()?.as_deref()) == Freshness::Current {
         return Ok(());
     }
+    let stamp = stamp_path()?;
     super::run(Command::new("omarchy").args(["restart", "shell"]))?;
     let stamp_dir = stamp.parent().ok_or("invalid state path")?;
     fs::create_dir_all(stamp_dir).map_err(|error| error.to_string())?;
@@ -704,6 +796,70 @@ mod tests {
         assert!(view.contains("text: root.presenceMessage"));
     }
 
+    /// The refusal text must cover every reason the daemon gives, and must
+    /// never decide anything.
+    #[test]
+    fn the_rendered_service_explains_every_refusal_without_acting_on_it() {
+        use omarchy_presence_unlock_protocol::wire;
+
+        let rendered = render_service(STOCK_SERVICE).unwrap();
+        for reason in wire::POLICY_DENIALS {
+            assert!(
+                rendered.contains(&format!("case \"{reason}\":")),
+                "no text for {reason}"
+            );
+        }
+        assert!(rendered.contains(&format!("case \"{}\":", wire::REFUSAL_UNAVAILABLE)));
+        assert!(rendered.contains(&format!("var prefix = \"{}\"", wire::REFUSAL_PREFIX)));
+        assert_eq!(rendered.matches("PamResult.Success").count(), 1);
+        // PAM reports an unreachable daemon as an error, not a refusal.
+        assert_eq!(
+            rendered
+                .matches("root.presenceMessage = root.presenceRefusalText()")
+                .count(),
+            2
+        );
+    }
+
+    /// An asset or helper that changed is as outdated as the service itself,
+    /// and the order a directory lists its files in is not a change.
+    #[test]
+    fn the_fingerprint_covers_every_file_the_clone_carries() {
+        let root = env::temp_dir().join(format!("opu-fingerprint-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let (one, two) = (root.join("One.qml"), root.join("Two.js"));
+        fs::write(&one, "one").unwrap();
+        fs::write(&two, "two").unwrap();
+        let clone = |service: &str, reversed: bool| {
+            let mut copied = vec![
+                (one.clone(), "One.qml".to_string()),
+                (two.clone(), "Two.js".to_string()),
+            ];
+            if reversed {
+                copied.reverse();
+            }
+            fingerprint(&Clone {
+                files: vec![(SERVICE_FILE.to_string(), service.to_string())],
+                copied,
+            })
+            .unwrap()
+        };
+
+        let applied = clone("service", false);
+        assert_eq!(applied, clone("service", true));
+        assert_ne!(applied, clone("changed", false));
+        fs::write(&two, "changed").unwrap();
+        assert_ne!(applied, clone("service", false));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_lock_with_no_record_is_outdated() {
+        assert_eq!(compare("abc", Some("abc")), Freshness::Current);
+        assert_eq!(compare("abc", Some("def")), Freshness::Outdated);
+        assert_eq!(compare("abc", None), Freshness::Outdated);
+    }
+
     #[test]
     fn the_rendered_service_preserves_legacy_blank_timing() {
         let timer = "  Timer {\n    id: idleBlankTimer\n    interval: 5000\n  }\n";
@@ -749,7 +905,7 @@ mod tests {
         );
         let error = render_service(&moved).unwrap_err();
         assert!(error.contains("Service.qml"));
-        assert!(error.contains("doctor"));
+        assert!(error.contains("omarchy-presence-unlock setup"));
 
         let duplicated = format!("{STOCK_VIEW}{STOCK_VIEW}");
         assert!(render_view(&duplicated).is_err());
