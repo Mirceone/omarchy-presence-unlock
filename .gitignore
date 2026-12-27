@@ -1,6 +1,8 @@
 /target/
 /pocs/
 .DS_Store
+# Release sources that makepkg downloads next to the root PKGBUILD.
+/omarchy-presence-unlock-*.tar.gz
 packaging/local/*.pkg.tar.zst
 packaging/local/src/
 packaging/local/pkg/
