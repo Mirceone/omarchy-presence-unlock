@@ -7,6 +7,8 @@
 #
 # The package is built from GitHub's tag tarball with the root PKGBUILD, exactly
 # as an AUR user would build it, so its checksum is computed after the tag exists.
+# The last job records that checksum in the PKGBUILD on main: the tagged copy
+# cannot hold it, being part of the archive it describes.
 
 name: Release
 
@@ -177,3 +179,36 @@ jobs:
         run: |
           sha256sum -- *.pkg.tar.zst > SHA256SUMS
           gh release create "$TAG" --verify-tag --generate-notes --title "$TAG" -- *.pkg.tar.zst SHA256SUMS
+
+  checksum:
+    name: Record the source checksum on main
+    needs: [bump, publish]
+    if: always() && needs.publish.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      TAG: ${{ needs.bump.outputs.tag || github.ref_name }}
+
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v6
+        with:
+          ref: main
+
+      - name: Update PKGBUILD
+        run: |
+          source ./PKGBUILD
+          if [[ v$pkgver != "$TAG" ]]; then
+            echo "::warning::main is at $pkgver, not $TAG; PKGBUILD left unchanged"
+            exit 0
+          fi
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/source.tar.gz" "${source[0]#*::}"
+          checksum=$(sha256sum "$RUNNER_TEMP/source.tar.gz" | cut -d' ' -f1)
+          sed -i "s/^sha256sums=.*/sha256sums=('$checksum')/" PKGBUILD
+          if git diff --quiet; then
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --all --message "build: record the $TAG source checksum"
+          git push origin HEAD:main

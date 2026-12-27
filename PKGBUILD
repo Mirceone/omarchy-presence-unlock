@@ -10,7 +10,7 @@ backup=('etc/pam.d/omarchy-lock-presence')
 depends=('bluez' 'pam' 'omarchy' 'hyprland' 'systemd')
 makedepends=('cargo' 'clang')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('879858aa19665a02ce62fdcc5094049f3c09e45eb2d1d1e81ee8f169cd9b1fe3')
+sha256sums=('bc97f313db7ee6bc02c8abf807486e99a423e74ff1a9b7d062547535876dc1b6')
 options=('!debug')
 
 prepare() {
