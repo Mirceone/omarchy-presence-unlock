@@ -2,7 +2,7 @@
 
 use crate::{
     ble::{Advertisement, Needs},
-    identity::{Identity, Verdict},
+    identity::{Identities, Identity},
     profile::{Observation, Profile},
     wire,
 };
@@ -291,13 +291,13 @@ impl Fleet {
         &self.devices
     }
 
-    /// True when some device might be behind `address`, so the caller should pay
-    /// for the payload reads and call [`Fleet::observe`].
+    /// The enrolled identities, for recognising devices before they reach policy.
     #[must_use]
-    pub fn is_interested(&self, address: &[u8; 6]) -> bool {
+    pub fn identities(&self) -> Identities {
         self.devices
             .iter()
-            .any(|device| device.spec.identity.verdict(address) != Verdict::Reject)
+            .map(|device| device.spec.identity.clone())
+            .collect()
     }
 
     /// Folds one advertisement into every device it matches.
@@ -538,7 +538,7 @@ mod tests {
     fn an_empty_fleet_denies() {
         let fleet = Fleet::new(Vec::new(), MultiDeviceAuth::Any);
         assert_eq!(fleet.check(0), Decision::Deny(wire::DENY_NO_DEVICE));
-        assert!(!fleet.is_interested(&[1, 2, 3, 4, 5, 6]));
+        assert!(!fleet.identities().is_interested(&[1, 2, 3, 4, 5, 6]));
     }
 
     #[test]
@@ -638,7 +638,7 @@ mod tests {
     #[test]
     fn a_fleet_is_interested_only_in_configured_addresses() {
         let fleet = Fleet::new(vec![watch_spec("watch")], MultiDeviceAuth::Any);
-        assert!(fleet.is_interested(&[1, 2, 3, 4, 5, 6]));
-        assert!(!fleet.is_interested(&[7, 7, 7, 7, 7, 7]));
+        assert!(fleet.identities().is_interested(&[1, 2, 3, 4, 5, 6]));
+        assert!(!fleet.identities().is_interested(&[7, 7, 7, 7, 7, 7]));
     }
 }

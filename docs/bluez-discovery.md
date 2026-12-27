@@ -28,47 +28,78 @@ References:
 - [bluer discovery implementation](https://github.com/bluez/bluer/blob/master/bluer/src/adapter.rs)
 - [Linux active discovery implementation](https://github.com/torvalds/linux/blob/master/net/bluetooth/hci_sync.c)
 
-## Scanner changes
+## Scanner design
 
-The scanner uses stable Adapter1 discovery methods on a private D-Bus connection.
-It releases and reacquires **only its own** discovery session once per second,
-awaiting each operation. When it is the sole discovery client, this gives the
-controller new scan periods rather than waiting for the approximately 10-second
-bursts. No adapter power cycling, Bluetooth service restart, experimental
-monitor registration, direct HCI commands, or added privileges are involved.
-Cancelling the scanner closes its connection and releases its session.
+The scanner uses stable Adapter1 methods on a private D-Bus connection and holds
+one discovery session for as long as it runs. No adapter power cycling, Bluetooth
+service restart, experimental monitor registration, direct HCI commands, or added
+privileges are involved. Cancelling the scanner closes its connection and
+releases its session.
 
-Evidence comes from Device1 PropertiesChanged signals on the selected adapter;
-there is no device enumeration or property-read fallback. Fields stay within one
-signal. A Watch sample requires live RSSI and ManufacturerData together, plus
-any payload identity criteria configured for that device. One signal is at most
-one observation. Equal payload bytes in separate live reports are permitted;
-an unchanged unlocked Watch is expected to repeat its payload. The existing
-spacing, signal threshold, identity matching, lock-state evaluation, sample
-window, freshness, PAM protocol, and password fallback remain in force.
+### Restarting the scan
 
-A live lock assertion without RSSI can revoke previous evidence, but never add
-samples or refresh qualifying evidence. Missing payload criteria never match by
-borrowing an older name, service UUID, or manufacturer payload.
+Once per second the scanner checks how often each enrolled device was heard. If a
+device heard in the last 30 seconds was not heard repeatedly in the last one, the
+scanner changes its discovery filter between two RSSI floors, -127 and -126 dBm.
+Neither filters anything out, but BlueZ restarts the scan when its merged filter
+changes (`update_discovery_filter` in `src/adapter.c`), which gives the
+controller a new scan period instead of waiting for the next burst. An absent
+device causes no restarts, and neither does a controller that repeats reports.
 
-Signal receipt time is retained through the bounded processing queue rather
-than replaced at policy evaluation. Queue overflow or transport failure stops
-the scanner and causes the existing daemon loop to invalidate evidence.
+Stopping and starting discovery would restart the scan too, but ending the last
+session has side effects: BlueZ deletes temporary non-connectable devices,
+invalidates every RSSI, and turns `Discovering` off, which makes an open Omarchy
+Bluetooth panel start its own discovery at the same moment.
 
-Every 30 seconds, diagnostics report session renewals, discovery still active
-after release, interested signals, missing RSSI, report gaps, and per-profile
-counted samples, last qualifying age and decision. No keys, addresses, names,
-or advertising bytes are logged. `doctor` remains a setup check; passing it
-does not establish that packet cadence can satisfy the policy.
+While another client scans without an RSSI floor, BlueZ ignores ours, so changing
+it does not disturb that scan. The other client's scan periods then set the pace.
+
+### What counts as evidence
+
+- **Sender.** Only signals from the unique name that owns `org.bluez` are
+  believed. The system bus delivers a signal addressed directly to the scanner
+  whoever sent it, so match rules alone do not establish this.
+- **Provenance.** RSSI and payload must come from one signal: a Device1
+  PropertiesChanged, or the InterfacesAdded that announces a new device in
+  response to its advertisement. Cached values are never evidence.
+- **Names and service UUIDs.** BlueZ announces these when they change, not with
+  each advertisement, so the last known value is remembered until BlueZ forgets
+  the device. They identify a device; they never show that it is present.
+- **Lock assertions.** One without RSSI, including when RSSI was invalidated in
+  the same signal, revokes previous evidence but never adds a sample.
+
+A Watch sample requires live RSSI and ManufacturerData together. Equal payload
+bytes in separate reports are permitted; an unchanged unlocked Watch is expected
+to repeat its payload. Spacing, signal threshold, identity matching, lock-state
+evaluation, sample window, freshness, PAM protocol, and password fallback are
+unchanged.
+
+Signals from devices that are not enrolled are discarded before the bounded
+queue. Signal receipt time is retained through that queue rather than replaced at
+policy evaluation. Queue overflow, transport failure, a BlueZ restart, or the end
+of the discovery session stops the scanner, and the daemon loop then invalidates
+all evidence and starts again.
+
+Every 30 seconds, diagnostics report scan restarts, interested signals, missing
+RSSI, report gaps, and per-profile counted samples, last qualifying age and
+decision. No keys, addresses, names, or advertising bytes are logged. `doctor`
+remains a setup check; passing it does not establish that packet cadence can
+satisfy the policy.
 
 ## Validation
 
 Regression tests use real D-Bus message marshalling and the existing fleet policy.
-The six scanner tests cover repeated identical live payloads, unrelated or
-partial signals, cached object notifications, wrong adapters, invalid RSSI,
-10-second bursts, weak signal, identity mismatch, lock revocation and expiry.
+They cover repeated identical live payloads, unrelated or partial signals, forged
+senders, new and already known devices, wrong adapters, invalid RSSI, 10-second
+bursts, weak signal, identity mismatch, lock revocation, expiry, the end of
+discovery, and when a scan restart is due.
 
-Hardware testing reported by the contributor:
+The scanner was also run against a simulated BlueZ on a private bus that reports
+each device once per scan. The restart method follows from the source of BlueZ
+5.66, 5.87 and 5.88 and **has not yet been tested on hardware**.
+
+Hardware testing reported by the contributor, for the first version of this
+scanner, which stopped and started discovery once per second:
 
 - MacBook Pro 14-inch (2021), Apple M1 Pro.
 - Native Omarchy 4.5 on aarch64.
@@ -92,22 +123,17 @@ No IRKs, Bluetooth identifiers, or raw captures accompany this report.
 Sleep/wake reliability and reboot behavior have not been verified. The clock
 and fail-closed transport handling are not substitutes for those hardware tests.
 
-Other clients may keep the shared discovery procedure running when this client
-releases its session. The `shared-or-stopping` counter identifies that condition
-but is not proof of another client: BlueZ can still be completing a stop. This
-scanner never stops another client's session. Renewals also create short scan
-gaps and add controller work; radio load and power use need measurement.
+While another client scans, the scanner cannot always restart the scan, so a
+controller that filters duplicates may deliver too few reports to authorize.
+Restarts also create short scan gaps and add controller work while a device is
+near; radio load and power use need measurement.
 
-BlueZ can omit unchanged RSSI and can coalesce notifications. The first report
-that creates a Device1 object is intentionally not counted from InterfacesAdded;
-if temporary objects are repeatedly removed and only their first report is
-delivered, this conservative path can still fail to collect enough evidence.
-The scanner conservatively denies when a signal lacks required fields; profiles
-that need name or UUID fields may therefore see reduced availability. Signals are live
-host notifications, not HCI packet IDs or radio timestamps. This change never
-counts a cached property read, but cannot recover reports suppressed below
-D-Bus. A future packet transport would need separately reviewed access and
-packet timestamp handling if this conservative stable API path is insufficient.
+BlueZ can coalesce notifications, and the scanner denies when a signal lacks
+required fields. Signals are live host notifications, not HCI packet IDs or radio
+timestamps. This change never counts a cached property read, but cannot recover
+reports suppressed below D-Bus. A future packet transport would need separately
+reviewed access and packet timestamp handling if this conservative stable API
+path is insufficient.
 
 On another system, compare HCI scan periods and fresh Watch report cadence with
 the diagnostic counters. Verify authorization, locked/off-wrist denial, stale
